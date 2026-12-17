@@ -22,18 +22,24 @@ def parse_identity(payload):
         raise Denied() from None
 
 
-def origin(url):
+def origin(url, *, allow_http=False):
+    if type(allow_http) is not bool:
+        raise ValueError("allow_http must be a boolean")
+    schemes = ("https", "http") if allow_http else ("https",)
     u = urlsplit(url)
-    if (u.scheme != "https" or not u.hostname or u.username is not None or u.path not in ("", "/")
+    if (u.scheme not in schemes or not u.hostname or u.username is not None or u.path not in ("", "/")
             or u.query or u.fragment or "\\" in url or any(c.isspace() for c in url)):
-        raise ValueError("Expected an HTTPS origin without path, credentials or query")
+        raise ValueError("Invalid CAS or public origin. HTTP requires allow_http=True")
+    if u.port == 0 or u.netloc.endswith(":"):
+        raise ValueError("Invalid origin port")
     return url.rstrip("/")
 
 
 class Client:
-    def __init__(self, server_url, public_url):
-        self.server = origin(server_url)
-        self.callback = origin(public_url) + "/cas/callback"
+    def __init__(self, server_url, public_url, *, allow_http=False):
+        self.server = origin(server_url, allow_http=allow_http)
+        self.callback = origin(public_url, allow_http=allow_http) + "/cas/callback"
+        self.secure_cookie = urlsplit(self.callback).scheme == "https"
         self.pool = urllib3.PoolManager(cert_reqs="CERT_REQUIRED", maxsize=4)
 
     def service(self, state):

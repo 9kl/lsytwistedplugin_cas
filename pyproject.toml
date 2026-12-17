@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lsytwistedplugin-cas"
-version = "0.1.0"
+version = "0.1.1"
 description = "Twisted CAS 3 client with local approval and first administrator enrollment"
 readme = "README.md"
 requires-python = ">=3.10"

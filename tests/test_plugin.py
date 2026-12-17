@@ -153,3 +153,35 @@ def test_browser_flow(store):
     req = Request(jar)
     plugin.start(req)
     assert req.status == 503
+
+
+@pytest.mark.parametrize("server,app,flag", [
+    ("http://cas.test", "https://app.test", False),
+    ("https://cas.test", "http://app.test", False),
+    ("http://cas.test", "http://app.test", "false"),
+    ("ftp://cas.test", "http://app.test", True),
+    ("http://cas.test", "http://user:pass@app.test", True),
+])
+def test_http_requires_explicit_opt_in(server, app, flag):
+    from lsytwistedplugin_cas import Client
+    with pytest.raises(ValueError):
+        Client(server, app, allow_http=flag)
+
+
+@pytest.mark.parametrize("app,secure,key", [
+    ("http://app.test:8080", False, b"http-gate"),
+    ("https://app.test", True, b"__Host-gate"),
+])
+def test_cookie_policy_follows_public_origin(store, app, secure, key):
+    from unittest.mock import Mock
+    plugin = CasPlugin("http://cas.test", app, store, reactor=object(),
+                       allow_http=True, cookie_name="__Host-gate")
+    assert plugin.key == key
+    assert plugin.flow == key + b"-flow"
+    assert plugin.client.service("abc") == app + "/cas/callback?state=abc"
+    req = Mock()
+    for name in (plugin.key, plugin.flow):
+        for value, age in (("123", 120), ("", 0)):
+            plugin._set_cookie(req, name, value, age)
+            req.addCookie.assert_called_with(name, value.encode(), path=b"/", secure=secure,
+                                            httpOnly=True, sameSite=b"lax", max_age=str(age).encode())

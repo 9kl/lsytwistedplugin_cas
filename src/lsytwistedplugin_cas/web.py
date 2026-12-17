@@ -34,11 +34,6 @@ def cookie(req, key):
     return (req.getCookie(key) or b"").decode("ascii", "replace")
 
 
-def set_cookie(req, key, value, age):
-    req.addCookie(key, value.encode(), path=b"/", secure=True, httpOnly=True,
-                  sameSite=b"lax", max_age=str(age).encode())
-
-
 def redirect(req, url):
     req.setResponseCode(303)
     req.setHeader(b"location", url.encode("ascii"))
@@ -86,16 +81,19 @@ class Leaf(Resource):
 
 class CasPlugin:
     def __init__(self, server_url, public_url, users, *, cookie_name="__Host-iot",
-                 home="/", title="管理后台", lifetime=28800, idle=1800, reactor=None):
+                 home="/", title="管理后台", lifetime=28800, idle=1800, reactor=None, allow_http=False):
         if reactor is None:
             from twisted.internet import reactor
         if not re.fullmatch(r"__Host-[A-Za-z0-9_-]+", cookie_name):
             raise ValueError("Use a unique __Host- cookie name")
         if not re.fullmatch(r"/[A-Za-z0-9_-]*", home) or min(lifetime, idle) < 1:
             raise ValueError("Invalid home path or session expiry")
-        self.client = Client(server_url, public_url)
+        self.client = Client(server_url, public_url, allow_http=allow_http)
         self.users = users
         self.users.bind(self.client.server)
+        # The public origin, not the reverse proxy's upstream protocol, sets cookie policy.
+        if not self.client.secure_cookie:
+            cookie_name = "http-" + cookie_name.removeprefix("__Host-")
         self.key = cookie_name.encode()
         self.flow = self.key + b"-flow"
         self.home, self.title = home, escape(title)
@@ -103,6 +101,10 @@ class CasPlugin:
         self.reactor = reactor
         self.pool = None
         self.busy = 0
+
+    def _set_cookie(self, req, key, value, age):
+        req.addCookie(key, value.encode(), path=b"/", secure=self.client.secure_cookie,
+                      httpOnly=True, sameSite=b"lax", max_age=str(age).encode())
 
     def install(self, root, *, login_page=True):
         routes = {b"logout": self.logout, b"setup": self.setup, b"users": self.manage}
@@ -162,7 +164,7 @@ class CasPlugin:
             return error(req, 405, "请求方法无效")
         def go(_):
             nonce = secrets.token_urlsafe(32)
-            set_cookie(req, self.flow, nonce, 300)
+            self._set_cookie(req, self.flow, nonce, 300)
             return redirect(req, self.client.login(digest(nonce)))
         return self.work(req, self.client.check, go)
 
@@ -176,7 +178,7 @@ class CasPlugin:
         if b"state" not in req.args:
             return redirect(req, "/cas/login")
         nonce = cookie(req, self.flow)
-        set_cookie(req, self.flow, "", 0)
+        self._set_cookie(req, self.flow, "", 0)
         if not nonce or not secrets.compare_digest(state.encode(), digest(nonce).encode()):
             return error(req, 403, "登录请求已过期或不匹配")
         previous = cookie(req, self.key)
@@ -188,7 +190,7 @@ class CasPlugin:
 
         def complete(result):
             status, sid = result
-            set_cookie(req, self.key, sid or "", self.lifetime if sid else 0)
+            self._set_cookie(req, self.key, sid or "", self.lifetime if sid else 0)
             if status == "setup":
                 return redirect(req, "/setup")
             if status == "active":
@@ -263,7 +265,7 @@ class CasPlugin:
             def complete(ok):
                 if not ok:
                     return error(req, 403, "初始化码无效或初始化已完成")
-                set_cookie(req, self.key, "", 0)
+                self._set_cookie(req, self.key, "", 0)
                 return redirect(req, "/cas/login")
             return self.work(req, lambda: self.users.initialize(user, code), complete)
         return self.authorized(req, show, setup=True)
@@ -298,7 +300,7 @@ class CasPlugin:
             return error(req, 405, "请使用 POST 退出")
         sid = cookie(req, self.key)
         def complete(_):
-            set_cookie(req, self.key, "", 0)
+            self._set_cookie(req, self.key, "", 0)
             return redirect(req, self.client.server + "/cas/logout")
         return self.authorized(req, lambda _: self.work(req, lambda: self.users.logout(sid), complete),
                                online=False)

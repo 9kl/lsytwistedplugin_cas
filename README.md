@@ -6,7 +6,7 @@
 python -m pip install lsytwistedplugin-cas
 ```
 
-**兼容性**　需要 Python 3.10+、Twisted 24.11+ 和 HTTPS。默认客户端适配 `lnwork_cas`，依赖 `/api/health` 以及 CAS 3.0 JSON 中的 `userId` 数组。其他 CAS 实现需先核对接口和属性格式。
+**兼容性**　需要 Python 3.10+、Twisted 24.11+。默认要求 HTTPS，受控测试环境可显式允许 HTTP。默认客户端适配 `lnwork_cas`，依赖 `/api/health` 以及 CAS 3.0 JSON 中的 `userId` 数组。其他 CAS 实现需先核对接口和属性格式。
 
 ## 1. 统一约定
 
@@ -53,7 +53,7 @@ python -m pip install lsytwistedplugin-cas
 ```python
 from lsytwistedplugin_cas import parse_identity
 
-# payload 必须来自后端经 HTTPS 直接验票取得的 JSON。
+# payload 必须来自后端直接向配置的 CAS 验票取得的 JSON。
 cas_user_id, username, display_name = parse_identity(payload)
 ```
 
@@ -71,9 +71,9 @@ cas_user_id, username, display_name = parse_identity(payload)
 
 - 启用子系统及 SLO，保留门户原有展示规则。默认落地地址 `cas_login_url` 留空，应用用 `home` 指定首页。普通验票不需要应用密钥。
 - 用户浏览器需能访问 CAS 和子系统，子系统后端需能访问 CAS 的验票和健康接口，CAS 后端需能向子系统 SLO 地址发 POST。配置正确的 TLS 信任链。
-- 当前插件按 HTTPS 独立站点根路径部署。反向代理保留查询参数、表单和 Cookie，禁止缓存管理响应。仅允许可信 CAS 出口经内网或受控代理访问 `/cas/slo`，后端端口不可绕过代理直连。对认证路由限速、限制请求体，日志排除票据、初始化码、Cookie 和 CSRF 值。
+- 默认按 HTTPS 独立站点根路径部署。反向代理保留查询参数、表单和 Cookie，禁止缓存管理响应。仅允许可信 CAS 出口经内网或受控代理访问 `/cas/slo`，后端端口不可绕过代理直连。对认证路由限速、限制请求体，日志排除票据、初始化码、Cookie 和 CSRF 值。
 - 每个实例使用独立的持久化数据库、Cookie 名及受限文件权限。不要把用户库放到静态资源目录或随安装包覆盖。默认 SQLite 实现适合单机部署，跨主机多副本应另接共享存储。
-- 通过门户进入时，现有 CAS 会直接带票回调。插件在缺少本地 `state` 时发起一次带浏览器关联的 SSO 往返，使用新票完成登录。CAS 会话有效时通常无需再输密码。插件 0.1.0 统一返回配置的首页，不跟随任意 `redirect_url`，门户快捷菜单暂不支持精确落页。
+- 通过门户进入时，现有 CAS 会直接带票回调。插件在缺少本地 `state` 时发起一次带浏览器关联的 SSO 往返，使用新票完成登录。CAS 会话有效时通常无需再输密码。插件统一返回配置的首页，不跟随任意 `redirect_url`，门户快捷菜单暂不支持精确落页。
 
 ## 4. 开发接入
 
@@ -109,6 +109,26 @@ cas.install(root)  # 先移除旧登录、退出路由，避免重复挂载
   <button type="submit">统一身份认证登录</button>
 </form>
 ```
+
+#### 本机和隔离测试网使用 HTTP
+
+从 0.1.1 起可显式设置布尔值 `allow_http=True`。以下示例适用于 CAS 和闸门网关运行在同一台开发机的场景。水文网关可改用端口 9018、独立的用户库和 Cookie 名。
+
+```python
+cas = CasPlugin(
+    server_url="http://localhost:8443",
+    public_url="http://127.0.0.1:8080",
+    users=SQLiteUsers("gate-users.db"),
+    cookie_name="__Host-gate",
+    allow_http=True,
+)
+```
+
+CAS 通过 HTTP 提供服务时，配置 `server.cookie_secure: false`，并按实际地址登记回调和退出地址。注册、浏览器和插件应使用完全相同的主机名和端口。浏览器不会按端口隔离 Cookie，多个应用须使用不同名称，CAS 建议使用独立主机名。
+
+只有应用的 `public_url` 为 HTTP 时，插件才将 Cookie 名从 `__Host-gate` 改为 `http-gate`，并省略 Secure。会话及登录流程 Cookie 仍保留 HttpOnly 和 SameSite=Lax。HTTPS 应用保持 Secure 和原名，反向代理的内部 HTTP 连接不影响此选择。插件不会在 HTTPS 请求失败后回退 HTTP。
+
+HTTP 无法防止链路窃听或篡改，票据、会话及初始化码均可能暴露。仅用于本机或隔离网络。跨不可信网络请部署 HTTPS。更改 CAS 地址或协议会触发身份来源校验，切换前请核对用户库绑定。
 
 ### 4.2 保护业务资源
 
@@ -200,7 +220,7 @@ root.putChild(b"api", api)
 | 主动退出 | 使用带 CSRF 的 POST 表单跳转退出。即使 CAS 不可达也先注销本地会话，无法保证其他站点同时退出 |
 | 收到 SLO | 解析表单 `logoutRequest` 中的 `SessionIndex`，按 ST 摘要销毁对应会话，重复通知可安全处理 |
 
-**可用性边界。** 0.1.0 每次受保护请求都会访问已有的 `GET /api/health`，因此每次多一次网络往返。该接口只检查 CAS 进程响应，不验证数据库、上游身份源或个人账号状态。若仅认证依赖异常且健康接口正常，新登录可能失败，已建立的本地会话可能仍可用。上线前应对仪表盘轮询频率做容量测试。
+**可用性边界。** 每次受保护请求都会访问已有的 `GET /api/health`，因此每次多一次网络往返。该接口只检查 CAS 进程响应，不验证数据库、上游身份源或个人账号状态。若仅认证依赖异常且健康接口正常，新登录可能失败，已建立的本地会话可能仍可用。上线前应对仪表盘轮询频率做容量测试。
 
 **撤销边界。** 现有 CAS 的主动退出、撤销单会话可触发 SLO。禁用账号、重置密码、批量撤销或回调网络故障不保证每个应用立即收到通知。紧急停权时同时在相关应用禁用该用户。默认业务会话绝对期限 8 小时、空闲期限 30 分钟，可按项目缩短。不要用反复核销 ST 或跨域复制 CAS Cookie 的方式维持登录。
 
