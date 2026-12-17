@@ -1,0 +1,1 @@
+include tests/http_smoke.py

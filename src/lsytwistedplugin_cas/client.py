@@ -1,0 +1,64 @@
+"""CAS protocol adapter for lnwork_cas."""
+import json
+from urllib.parse import urlencode, urlsplit
+import urllib3
+from .store import Denied
+
+
+def parse_identity(payload):
+    try:
+        response = payload["serviceResponse"]
+        success = response["authenticationSuccess"]
+        attrs = success["attributes"]
+        name, ids = success["user"], attrs["userId"]
+        if ("authenticationFailure" in response or not isinstance(ids, list) or len(ids) != 1
+                or any(not isinstance(v, str) or not v.strip() for v in (name, ids[0]))):
+            raise Denied()
+        display = attrs.get("displayName", [name])
+        if not isinstance(display, list) or len(display) != 1 or not isinstance(display[0], str):
+            raise Denied()
+        return ids[0], name, display[0] or name
+    except (KeyError, TypeError, AttributeError):
+        raise Denied() from None
+
+
+def origin(url):
+    u = urlsplit(url)
+    if (u.scheme != "https" or not u.hostname or u.username is not None or u.path not in ("", "/")
+            or u.query or u.fragment or "\\" in url or any(c.isspace() for c in url)):
+        raise ValueError("Expected an HTTPS origin without path, credentials or query")
+    return url.rstrip("/")
+
+
+class Client:
+    def __init__(self, server_url, public_url):
+        self.server = origin(server_url)
+        self.callback = origin(public_url) + "/cas/callback"
+        self.pool = urllib3.PoolManager(cert_reqs="CERT_REQUIRED", maxsize=4)
+
+    def service(self, state):
+        return self.callback + "?" + urlencode({"state": state})
+
+    def login(self, state):
+        return self.server + "/cas/login?" + urlencode({"service": self.service(state)})
+
+    def get(self, path):
+        response = self.pool.request("GET", self.server + path, retries=False, redirect=False,
+                                     timeout=urllib3.Timeout(connect=2, read=3), preload_content=False)
+        try:
+            body = response.read(65537)
+            if response.status != 200 or len(body) > 65536:
+                raise OSError("CAS unavailable")
+            return json.loads(body)
+        finally:
+            response.close()
+            response.release_conn()
+
+    def validate(self, ticket, state):
+        query = urlencode({"service": self.service(state), "ticket": ticket, "format": "JSON"})
+        return parse_identity(self.get("/cas/p3/serviceValidate?" + query))
+
+    def check(self):
+        data = self.get("/api/health")
+        if data.get("code") != 0 or data.get("data", {}).get("status") != "ok":
+            raise OSError("CAS unavailable")

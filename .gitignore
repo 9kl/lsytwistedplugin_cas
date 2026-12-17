@@ -1,0 +1,13 @@
+__pycache__/
+*.egg-info/
+*.db*
+*.sqlite*
+.venv/
+.pytest_cache/
+build/
+dist/
+.env
+.env.*
+*.pem
+*.key
+/docs/Twisted应用对接指南.md
