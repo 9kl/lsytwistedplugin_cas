@@ -2,7 +2,7 @@ from html import escape
 import json
 import re
 import secrets
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from defusedxml import ElementTree
 from twisted.python.threadpool import ThreadPool
@@ -11,6 +11,7 @@ from twisted.web.resource import Resource
 from twisted.web.server import NOT_DONE_YET
 
 from .client import Client
+from .directory import CasDirectoryClient
 from .store import Denied, digest
 
 
@@ -80,15 +81,37 @@ class Leaf(Resource):
 
 
 class CasPlugin:
+    @classmethod
+    def from_config(cls, config, users, **kwargs):
+        """Use the same top-level Web settings as lnppm_admin and lnirrms_admin_v2."""
+        for key in ("CAS_SERVER_URL", "CAS_AFTER_LOGIN_WEB_URL"):
+            if not isinstance(config.get(key), str) or not config[key].strip():
+                raise ValueError(f"请配置 {key}")
+        url = config["CAS_AFTER_LOGIN_WEB_URL"]
+        dest = urlsplit(url)
+        if dest.query or any(ch.isspace() for ch in url):
+            raise ValueError("Invalid CAS_AFTER_LOGIN_WEB_URL")
+        public = f"{dest.scheme}://{dest.netloc}"
+        home = (dest.path or "/") + ("#" + dest.fragment if dest.fragment else "")
+        return cls(config["CAS_SERVER_URL"], public, users, home=home,
+                   internal_url=config.get("CAS_SERVER_INTERNAL_URL", ""),
+                   timeout=config.get("CAS_VALIDATE_TIMEOUT", 10),
+                   app_key=config.get("CAS_APP_KEY"), app_secret=config.get("CAS_APP_SECRET"),
+                   allow_http=config.get("CAS_ALLOW_HTTP", False), **kwargs)
+
     def __init__(self, server_url, public_url, users, *, cookie_name="__Host-iot",
-                 home="/", title="管理后台", lifetime=28800, idle=1800, reactor=None, allow_http=False):
+                 home="/", title="管理后台", lifetime=28800, idle=1800, reactor=None, allow_http=False,
+                 internal_url="", timeout=3, app_key=None, app_secret=None):
         if reactor is None:
             from twisted.internet import reactor
         if not re.fullmatch(r"__Host-[A-Za-z0-9_-]+", cookie_name):
             raise ValueError("Use a unique __Host- cookie name")
-        if not re.fullmatch(r"/[A-Za-z0-9_-]*", home) or min(lifetime, idle) < 1:
+        if (not re.fullmatch(r"/[A-Za-z0-9_-]*(?:#/[A-Za-z0-9_/-]*)?", home)
+                or type(lifetime) is not int or type(idle) is not int or min(lifetime, idle) < 1):
             raise ValueError("Invalid home path or session expiry")
-        self.client = Client(server_url, public_url, allow_http=allow_http)
+        self.client = Client(server_url, public_url, allow_http=allow_http,
+                             internal_url=internal_url, timeout=timeout)
+        self.directory = CasDirectoryClient(self.client, app_key, app_secret)
         self.users = users
         self.users.bind(self.client.server)
         # The public origin, not the reverse proxy's upstream protocol, sets cookie policy.
@@ -113,7 +136,7 @@ class CasPlugin:
         branch = Resource()
         for name, handler in [(b"login", self.start), (b"callback", self.callback), (b"slo", self.slo),
                               (b"session", self.session_info), (b"pending", self.pending),
-                              (b"disabled", self.disabled)]:
+                              (b"unbound", self.unbound), (b"disabled", self.disabled)]:
             branch.putChild(name, Leaf(handler))
         if any(k in root.children for k in [*routes, b"cas"]):
             raise ValueError("Remove conflicting legacy auth routes before installation")
@@ -195,8 +218,13 @@ class CasPlugin:
                 return redirect(req, "/setup")
             if status == "active":
                 return redirect(req, self.home)
+            if status == "unbound":
+                return redirect(req, "/cas/unbound")
             return redirect(req, "/cas/pending" if status == "pending" else "/cas/disabled")
         return self.work(req, authenticate, complete)
+
+    def unbound(self, req):
+        return error(req, 403, "当前 CAS 账号尚未绑定人员档案，请联系管理员绑定")
 
     def pending(self, req):
         return error(req, 403, "已提交访问申请，请等待管理员审核")

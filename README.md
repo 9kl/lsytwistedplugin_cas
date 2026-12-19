@@ -8,9 +8,27 @@ python -m pip install lsytwistedplugin-cas
 
 **兼容性**　需要 Python 3.10+、Twisted 24.11+。默认要求 HTTPS，受控测试环境可显式允许 HTTP。默认客户端适配 `lnwork_cas`，依赖 `/api/health` 以及 CAS 3.0 JSON 中的 `userId` 数组。其他 CAS 实现需先核对接口和属性格式。
 
+## 0.2.0 人员目录与业务库绑定
+
+使用 `CasPlugin.from_config(config, users, cookie_name="__Host-video")` 读取与 PPM、灌区一致的顶层配置。原有 `CasPlugin(..., SQLiteUsers(...))` 调用和网关审核流程保持不变。
+
+```yaml
+CAS_SERVER_URL: https://cas.example.com
+CAS_SERVER_INTERNAL_URL: ""  # 后端验票、健康检查和目录查询地址，留空沿用外部地址
+CAS_VALIDATE_TIMEOUT: 10
+CAS_AFTER_LOGIN_WEB_URL: https://video.example.com/#/overview
+CAS_APP_KEY: ""  # 目录查询使用的应用编码
+CAS_APP_SECRET: ""  # 仅保存在后端
+CAS_ALLOW_HTTP: false  # HTTP 会明文传输凭据，仅限受控网络
+```
+
+登录回调和单点退出取 Web 落地地址的站点根地址，分别加 `/cas/callback` 和 `/cas/slo`。仅有 Web 端的服务无需配置 App 或大屏。为应用在 CAS 开通基本目录查询权限。管理员接口应在工作线程调用 `cas.directory.search_users(keyword, page=1)`，绑定前用 `cas.directory.get_by_user_id(uid)` 复核账号存在且状态为 `active`。调用失败抛出 `CasDirectoryError`，不返回上游响应或电话。未配置凭据只影响目录访问。
+
+自定义存储实现 `SQLiteUsers` 的会话、初始化和退出接口。业务库按已验证的 `userId` 精确匹配人员。初始化后未绑定时 `accept` 返回 `("unbound", None)`，进入 `/cas/unbound`，无需建档或发起审批。自定义人员管理须覆盖 `manage` 并自行校验权限，换绑、解绑和禁用须同步撤销会话。下文的本地审核示例适用于 SQLite 模式。
+
 ## 1. 统一约定
 
-**人员只在 CAS 登录，每个子系统自行审核用户，只区分普通用户与管理员。** CAS 保留现有门户和显示规则。接入只使用已有的子系统注册、验票和退出接口，不改 CAS 代码或数据库，不增加 CAS 角色或权限表。
+**人员只在 CAS 登录，业务系统选择本地审核或预先绑定人员档案。** CAS 保留现有门户和显示规则。接入只使用已有的子系统注册、验票和退出接口，不改 CAS 代码或数据库，不增加 CAS 角色或权限表。
 
 | 环节 | 责任方 | 行为 |
 |---|---|---|

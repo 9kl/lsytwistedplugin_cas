@@ -1,5 +1,6 @@
 """CAS protocol adapter for lnwork_cas."""
 import json
+from math import isfinite
 from urllib.parse import urlencode, urlsplit
 import urllib3
 from .store import Denied
@@ -36,8 +37,12 @@ def origin(url, *, allow_http=False):
 
 
 class Client:
-    def __init__(self, server_url, public_url, *, allow_http=False):
+    def __init__(self, server_url, public_url, *, allow_http=False, internal_url="", timeout=3):
+        if isinstance(timeout, bool) or not isinstance(timeout, (float, int)) or not isfinite(timeout) or timeout <= 0:
+            raise ValueError("CAS_VALIDATE_TIMEOUT must be a positive number")
+        self.timeout = timeout
         self.server = origin(server_url, allow_http=allow_http)
+        self.backend = origin(internal_url, allow_http=allow_http) if internal_url else self.server
         self.callback = origin(public_url, allow_http=allow_http) + "/cas/callback"
         self.secure_cookie = urlsplit(self.callback).scheme == "https"
         self.pool = urllib3.PoolManager(cert_reqs="CERT_REQUIRED", maxsize=4)
@@ -49,8 +54,8 @@ class Client:
         return self.server + "/cas/login?" + urlencode({"service": self.service(state)})
 
     def get(self, path):
-        response = self.pool.request("GET", self.server + path, retries=False, redirect=False,
-                                     timeout=urllib3.Timeout(connect=2, read=3), preload_content=False)
+        response = self.pool.request("GET", self.backend + path, retries=False, redirect=False,
+                                     timeout=urllib3.Timeout(connect=min(2, self.timeout), read=self.timeout), preload_content=False)
         try:
             body = response.read(65537)
             if response.status != 200 or len(body) > 65536:
